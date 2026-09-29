@@ -77,6 +77,7 @@ type MessageItem = {
   content:     any;
   parent_id?:  string;
   thread_id?:  string;   // 话题群：该消息所属话题（omt_xxx）
+  mentions?:   { id: string; name?: string; id_type?: string; key?: string }[];   // @ 到的对象
 };
 
 type CardItem = {
@@ -130,12 +131,19 @@ async function fetchOwnOpenId(): Promise<void> {
 // 会话名 / 发送者名。优先级：names.json 手填 > 接口查 > 兜底。
 // 背景：单聊(chat_mode=p2p)的 im.chat.get 根本不返回 name 字段；contact.user.get
 // 在缺 contact 名字 scope 时也不返回 name。所以 names.json 作为可手填的兜底。
-type NamesCfg = { _comment?: string; chats?: Record<string, string>; users?: Record<string, string> };
+type NamesCfg = {
+  _comment?: string;
+  chats?: Record<string, string>;
+  users?: Record<string, string>;
+  mute_chats?: string[];   // 静音群：名单里的会话整条不推，只放行 @白咲 的那条
+};
 let namesCfg: NamesCfg = {};
+let muteSet = new Set<string>();
 
 function loadNames(): void {
   try { namesCfg = JSON.parse(readFileSync(NAMES_FILE, 'utf-8')); }
   catch { namesCfg = {}; }
+  muteSet = new Set(namesCfg.mute_chats ?? []);
 }
 
 // 首次运行时落一份带示例的配置，方便直接填。
@@ -144,9 +152,10 @@ function ensureNamesFile(): void {
     try {
       mkdirSync(LOG_DIR, { recursive: true });
       writeFileSync(NAMES_FILE, JSON.stringify({
-        _comment: 'chat_id / open_id 到显示名的映射，接口查不到时用这里兜底。改完 30s 内自动生效。',
+        _comment: 'chat_id / open_id 到显示名的映射，接口查不到时用这里兜底。改完 30s 内自动生效。mute_chats 里的会话不进 broker，只放行 @白咲 的消息。',
         chats: { 'oc_301ffef087b1570f6e3b76ae1ab1c302': '私聊·缺月' },
         users: { 'ou_66ec2934c2cf8f312aa4b6b03050984a': '缺月' },
+        mute_chats: [],
       }, null, 2), 'utf-8');
     } catch { /* best-effort */ }
   }
@@ -199,6 +208,24 @@ function startReceiver(): void {
       let content = msg.content;
       try { content = JSON.parse(content); } catch { /* 留原字符串 */ }
 
+      // 飞书事件里 mentions 带真实对象（open_id + 名字），但 content 里只剩 @_user_N 占位符。
+      // 之前只取 content，Agent 看不出这条 @ 的是谁——把 mentions 原样带进推送。
+      // 注意 mentions[].id 常是 {open_id,user_id,union_id} 对象而非裸字符串：直接拼模板会得到
+      // [object Object]，且和 ownOpenId 比不中（「含白咲自己」永不亮）——这里统一取 open_id。
+      const mentions = (Array.isArray(msg.mentions) ? msg.mentions : []).map((m: any) => {
+        const raw = m?.id;
+        const id = typeof raw === 'string' ? raw : (raw?.open_id || raw?.user_id || raw?.union_id || '');
+        return { id, name: m?.name, id_type: m?.id_type, key: m?.key };
+      });
+
+      // 静音群（缺月 2026-09-29 定）：名单里的会话默认整条不进 broker，只放行 @白咲 的那条。
+      // 名单在 names.json 的 mute_chats，30s 热加载；被丢的记一笔日志，免得看起来像消息丢了。
+      const chatId = msg.chat_id ?? '';
+      if (muteSet.has(chatId) && !(ownOpenId && mentions.some(m => m.id === ownOpenId))) {
+        log(`静音群跳过 chat=${chatId} msg=${msg.message_id ?? ''}`);
+        return;
+      }
+
       const item: MessageItem = {
         kind:        'message',
         message_id:  msg.message_id ?? '',
@@ -211,6 +238,7 @@ function startReceiver(): void {
         parent_id:   msg.parent_id || undefined,
         thread_id:   msg.thread_id || undefined,
       };
+      if (mentions.length) item.mentions = mentions;
       item.chat_name   = await lookupChatName(item.chat_id);
       item.sender_name = await lookupUserName(item.sender_id);
 
@@ -383,6 +411,15 @@ function contentToText(o: any): string {
   return '';
 }
 
+/** content 里的 @_user_N 占位符换成真名；没带 mentions 时原样返回。 */
+function renderContent(e: MessageItem): string {
+  let t = contentToText(e.content);
+  for (const m of e.mentions ?? []) {
+    if (m.key && m.name) t = t.split(m.key).join(`@${m.name}`);
+  }
+  return t;
+}
+
 /** 把整批事件渲染成一段给 Agent 读的文本。严格保留来源，供其决定 send 给谁。 */
 function renderBatch(batch: BatchItem[]): string {
   const lines: string[] = [`【broker 推来 ${batch.length} 条事件】`];
@@ -395,7 +432,12 @@ function renderBatch(batch: BatchItem[]): string {
       if (e.parent_id) lines.push(`   (回复自 parent_id=${e.parent_id})`);
       // 话题群：回复这条消息时带 reply_in_thread=true 就落在该话题里（往 omt_ id 直接发是 400，别试）。
       if (e.thread_id) lines.push(`   (话题 thread_id=${e.thread_id} — 想回在这个话题里，就回复这条 msg_id 并带 reply_in_thread=true)`);
-      lines.push(`   内容: ${contentToText(e.content)}`);
+      lines.push(`   内容: ${renderContent(e)}`);
+      if (e.mentions?.length) {
+        const list = e.mentions.map(m => `${m.name ?? '?'}(${m.id})`).join('、');
+        const self = ownOpenId && e.mentions.some(m => m.id === ownOpenId) ? '  ← 含白咲自己' : '';
+        lines.push(`   @提及: ${list}${self}`);
+      }
     } else if (e.kind === 'card') {
       lines.push(`#${i + 1} 卡片回调 | 卡片 msg_id: ${e.message_id} | 点击者: ${e.open_name ?? '?'}(${e.open_id}) | 动作: ${e.action} | 时间: ${fmtTime(e.timestamp)}`);
       if (e.form_value && Object.keys(e.form_value).length) lines.push(`   表单值: ${JSON.stringify(e.form_value)}`);

@@ -206,6 +206,74 @@ export function registerImTools(server: McpServer) {
     }),
   );
 
+  // ── read_merge_forward ─────────────────────────────────────────────────────
+  server.tool(
+    'feishu_im_read_merge_forward',
+    [
+      'Read the child messages inside a merged-forward (merge_forward) message.',
+      'Give the merge_forward message_id (om_xxx); returns each child message with its',
+      'msg_type and parsed content — text body, file file_key/file_name, image image_key.',
+      'Set download_files=true to also download file/image children to local temp files.',
+    ].join('\n'),
+    {
+      message_id:     z.string().describe('The merge_forward message ID (om_xxx)'),
+      download_files: z.boolean().default(false).optional()
+                      .describe('Also download file/image children to local temp files'),
+    },
+    async ({ message_id, download_files }) => withAuth(async () => {
+      const client = getLarkClient();
+      const res = await client.im.message.get({ path: { message_id } });
+      if (res.code !== 0) throw new Error(`Lark API ${res.code}: ${res.msg}`);
+      const items: any[] = res.data?.items ?? [];
+      // Children are marked by upper_message_id === the forward's own message_id.
+      // Fall back to "everything but the parent" if that marker is absent.
+      let children = items.filter((m: any) => m.upper_message_id === message_id);
+      if (children.length === 0) children = items.filter((m: any) => m.message_id !== message_id);
+
+      const out: any[] = [];
+      for (const m of children) {
+        let body: any = m.body?.content;
+        try { body = JSON.parse(body); } catch {}
+        const entry: any = {
+          message_id:       m.message_id,
+          upper_message_id: m.upper_message_id,
+          msg_type:         m.msg_type,
+          sender_id:        m.sender?.id,
+          create_time:      m.create_time,
+          content:          body,
+        };
+        if (download_files && body && (m.msg_type === 'file' || m.msg_type === 'image')) {
+          const fileKey = body.file_key ?? body.image_key;
+          const kind = m.msg_type === 'image' ? 'image' : 'file';
+          try {
+            // Merged-forward children have no resources of their own: the file lives
+            // under the PARENT forward's message_id. Using the child's id gives
+            // 234003 "File not in msg".
+            const r = await (client.im.messageResource as any).get({
+              path: { message_id, file_key: fileKey },
+              params: { type: kind },
+            });
+            const stream = typeof r.getReadableStream === 'function' ? r.getReadableStream() : r;
+            const buffer = await streamToBuffer(stream);
+            const contentType: string = r.headers?.['content-type'] ?? '';
+            const mime = contentType.split(';')[0].trim();
+            const dir = join(tmpdir(), 'lark-mcp');
+            await mkdir(dir, { recursive: true });
+            const name = body.file_name ?? `${fileKey}${MIME_TO_EXT[mime] ?? '.bin'}`;
+            const saved_path = join(dir, name);
+            await writeFile(saved_path, buffer);
+            entry.saved_path = saved_path;
+            entry.size_bytes = buffer.length;
+          } catch (e: any) {
+            entry.download_error = String(e?.message ?? e);
+          }
+        }
+        out.push(entry);
+      }
+      return { parent_message_id: message_id, count: out.length, children: out };
+    }),
+  );
+
   // ── search ─────────────────────────────────────────────────────────────────
   server.tool(
     'feishu_im_search',
@@ -247,6 +315,30 @@ export function registerImTools(server: McpServer) {
       const res = await (client as any).im.message.patch({
         path: { message_id },
         data: { content: card },
+      });
+      if (res.code !== 0) throw new Error(`Lark API ${res.code}: ${res.msg}`);
+      return { updated: true, message_id };
+    }),
+  );
+
+  // ── update_text (edit an already-sent text message) ────────────────────────
+  server.tool(
+    'feishu_im_update_text',
+    [
+      'Edit a text message that the bot already sent.',
+      'message_id — the om_xxx ID of the message to edit.',
+      'text       — the new plain-text content (replaces the old text entirely).',
+      'Only bot-sent text messages can be edited; others return an API error.',
+    ].join('\n'),
+    {
+      message_id: z.string().describe('Message ID to update (om_xxx)'),
+      text:       z.string().describe('New plain-text content (replaces the old text)'),
+    },
+    async ({ message_id, text }) => withAuth(async () => {
+      const client = getLarkClient();
+      const res = await client.im.message.update({
+        path: { message_id },
+        data: { msg_type: 'text', content: JSON.stringify({ text }) },
       });
       if (res.code !== 0) throw new Error(`Lark API ${res.code}: ${res.msg}`);
       return { updated: true, message_id };

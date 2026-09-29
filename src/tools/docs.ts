@@ -6,6 +6,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import https from 'https';
 import { createReadStream, statSync } from 'fs';
+import { mkdir, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { getLarkClient, asUser, withAuth } from '../client.js';
 import { getUserToken, getTenantAccessToken } from '../auth.js';
 import { withModuleAuth } from '../auth-guard.js';
@@ -277,6 +280,78 @@ async function createNestedBlocks(
   return { created_blocks: createdBlocks, total_created: createdBlocks.length };
 }
 
+// ── media download helpers ──────────────────────────────────────────────────
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp',
+  'application/pdf': '.pdf', 'application/zip': '.zip', 'text/plain': '.txt',
+  'application/msword': '.doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-excel': '.xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-powerpoint': '.ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+};
+
+/** Pull a filename out of a Content-Disposition header, if present. */
+function filenameFromDisposition(cd: string | undefined): string | null {
+  if (!cd) return null;
+  const star = cd.match(/filename\*=(?:UTF-8'')?([^;]+)/i);
+  const plain = cd.match(/filename="?([^";]+)"?/i);
+  const raw = (star?.[1] ?? plain?.[1])?.trim();
+  if (!raw) return null;
+  try { return decodeURIComponent(raw); } catch { return raw; }
+}
+
+/**
+ * Download a Drive item to /tmp/lark-mcp.
+ *
+ * Two different endpoints serve two different kinds of token, so we try each
+ * `kind` in order (and within a kind, the tenant token then the user token):
+ *   'media' → GET /drive/v1/medias/:file_token/download  — docx image/attachment
+ *   'file'  → GET /drive/v1/files/:file_token/download   — Drive file / wiki file node
+ */
+async function downloadDriveMedia(
+  client: any,
+  fileToken: string,
+  kinds: Array<'media' | 'file'> = ['media'],
+): Promise<any> {
+  let res: any;
+  let lastErr: any;
+  for (const kind of kinds) {
+    for (const useUser of [false, true]) {
+      try {
+        const opts = useUser ? asUser() : undefined;
+        const r = kind === 'file'
+          ? await client.drive.v1.file.download({ path: { file_token: fileToken } }, opts)
+          : await client.drive.v1.media.download({ path: { file_token: fileToken } }, opts);
+        const c = r?.code ?? r?.data?.code;
+        if (c !== undefined && c !== 0) { lastErr = new Error(`Lark API ${c}: ${r?.msg ?? r?.data?.msg}`); continue; }
+        res = r;
+        break;
+      } catch (e) { lastErr = e; }
+    }
+    if (res) break;
+  }
+  if (!res) throw lastErr;
+
+  const stream = typeof res.getReadableStream === 'function' ? res.getReadableStream() : res;
+  const chunks: Buffer[] = [];
+  for await (const c of stream) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+  const buffer = Buffer.concat(chunks);
+
+  const contentType: string = res.headers?.['content-type'] ?? '';
+  const mime = contentType.split(';')[0].trim();
+  const name = filenameFromDisposition(res.headers?.['content-disposition'])
+    ?? `${fileToken}${MIME_TO_EXT[mime] ?? '.bin'}`;
+  const dir = join(tmpdir(), 'lark-mcp');
+  await mkdir(dir, { recursive: true });
+  const saved_path = join(dir, name);
+  await writeFile(saved_path, buffer);
+
+  return { saved_path, file_name: name, size_bytes: buffer.length, content_type: contentType, file_token: fileToken };
+}
+
 export function registerDocTools(server: McpServer) {
   // ── search ─────────────────────────────────────────────────────────────────
   server.tool(
@@ -366,6 +441,62 @@ export function registerDocTools(server: McpServer) {
       });
 
       return { document_id, content: rawRes.data?.content, blocks };
+    }),
+  );
+
+  // ── download media (images / attachments embedded in a docx) ───────────────
+  server.tool(
+    'feishu_doc_download_media',
+    [
+      'List or download images and file attachments embedded in a Lark document.',
+      '',
+      'MODES:',
+      '  document_id only        — list every image/file in the doc (block_id, kind, token).',
+      '  document_id + block_id  — download that block\'s media to /tmp/lark-mcp.',
+      '  file_token              — download any Drive item directly (wiki file node: pass its obj_token).',
+      '',
+      'Uses the tenant token (falls back to the user token). Saved name comes from Content-Disposition.',
+    ].join('\n'),
+    {
+      document_id: z.string().optional().describe('Document token/ID (docx): list media, or locate a block to download.'),
+      block_id:    z.string().optional().describe('A specific image/file block_id in document_id — download that one.'),
+      file_token:  z.string().optional().describe('Direct Drive media token to download (e.g. a wiki file node obj_token).'),
+    },
+    async ({ document_id, block_id, file_token }) => withAuth(async () => {
+      const client = getLarkClient();
+
+      // ── direct token download ──────────────────────────────────────────────
+      if (file_token) {
+        return { downloaded: true, ...(await downloadDriveMedia(client, file_token, ['file', 'media'])) };
+      }
+      if (!document_id) throw new Error('Provide document_id (to list) or file_token (to download)');
+
+      // ── enumerate media blocks (tenant first, user fallback) ───────────────
+      const params = { page_size: 500, document_revision_id: -1 };
+      let res = await client.docx.v1.documentBlock.list({ path: { document_id }, params });
+      if (res.code !== 0) {
+        res = await client.docx.v1.documentBlock.list({ path: { document_id }, params }, asUser());
+      }
+      if (res.code !== 0) throw new Error(`Lark API ${res.code}: ${res.msg}`);
+
+      const media = ((res.data?.items ?? []) as any[])
+        .map((b: any) => {
+          const token = b.image?.token ?? b.file?.token;
+          if (!token) return null;
+          return {
+            block_id: b.block_id,
+            kind:     b.image?.token ? 'image' : 'file',
+            token,
+            name:     b.file?.name ?? undefined,
+          };
+        })
+        .filter(Boolean);
+
+      if (!block_id) return { document_id, count: media.length, media };
+
+      const target: any = media.find((m: any) => m.block_id === block_id);
+      if (!target) throw new Error(`No image/file block ${block_id} in document ${document_id}`);
+      return { document_id, block_id, kind: target.kind, ...(await downloadDriveMedia(client, target.token, ['media', 'file'])) };
     }),
   );
 

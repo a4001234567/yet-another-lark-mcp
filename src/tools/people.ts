@@ -27,7 +27,9 @@ export function registerPeopleTools(server: McpServer) {
       const res = await postWithAuth(getUserToken(), '/open-apis/search/v1/user', { query, page_size: String(page_size ?? 10) });
       if (res.code !== 0) throw new Error(`Lark API ${res.code}: ${res.msg}`);
       const users = (res.data?.users ?? []).map((u: any) => ({
-        open_id: u.id?.open_id,
+        // Search API v1 returns open_id / user_id at the top level; older shapes nested them under id.
+        open_id: u.open_id ?? u.id?.open_id,
+        user_id: u.user_id ?? undefined,
         name: u.name,
         en_name: u.en_name ?? undefined,
         department: u.department_name ?? undefined,

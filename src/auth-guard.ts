@@ -31,7 +31,7 @@ import { getLarkClient, withAuth } from './client.js';
 import { buildAuthCard, buildAuthSuccessCard, buildAuthFailCard, buildAuthDeniedCard } from './cards/auth.js';
 
 const MODULE_NAMES: Record<string, string> = {
-  calendar: '日历', task: '任务', docs: '文档', people: '通讯录',
+  calendar: '日历', task: '任务', docs: '文档', people: '通讯录', mail: '邮件',
   im: '消息', bitable: '多维表格', sheets: '电子表格', all: '全部',
 };
 

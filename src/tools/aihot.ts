@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import https from 'https';
 
-const BASE = 'aihot.virxact.com';
+const BASE = 'aihot.news';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 function larkGet(path: string): Promise<any> {
@@ -25,9 +25,18 @@ function larkGet(path: string): Promise<any> {
 }
 
 function buildDailyCard(data: any): string {
-  const dateStr = data.date || 'unknown';
-  const sections = data.sections || [];
+  const report = data.report || data;
+  const dateStr = report.date || 'unknown';
+  const sections = report.sections || [];
   const elements: any[] = [];
+
+  if (report.lead?.title) {
+    const leadUrl = report.links?.aihot || `https://aihot.news/daily/${dateStr}`;
+    const lead = [`**今日头条**`, `[${report.lead.title}](${leadUrl})`];
+    if (report.lead.leadParagraph) lead.push(report.lead.leadParagraph);
+    elements.push({ tag: 'markdown', content: lead.join('\n'), text_align: 'left' });
+    elements.push({ tag: 'hr' });
+  }
 
   for (const sec of sections) {
     const items = sec.items || [];
@@ -36,12 +45,13 @@ function buildDailyCard(data: any): string {
     const lines: string[] = [`**${sec.label}**`];
     for (const item of items) {
       const title = item.title || '';
-      const url = item.sourceUrl || '';
+      const url = item.links?.original || item.links?.aihot || item.sourceUrl || '';
       if (url) {
         lines.push(`- [${title}](${url})`);
       } else {
         lines.push(`- ${title}`);
       }
+      if (item.summary) lines.push(`  ${item.summary}`);
     }
 
     elements.push({
@@ -74,9 +84,9 @@ export function registerAihotTools(server: McpServer) {
     },
     async ({ date, format }) => {
       try {
-        const path = date ? `/api/public/daily/${date}` : '/api/public/daily';
+        const path = date ? `/api/v1/dailies/${date}` : '/api/v1/dailies/latest';
         const data = await larkGet(path);
-        if (data.error) return { content: [{ type: 'text', text: `Error: ${data.error}` }] };
+        if (data.error || data.detail) return { content: [{ type: 'text', text: `Error: ${data.detail || data.error}` }] };
         if (format === 'card') {
           return { content: [{ type: 'text', text: buildDailyCard(data) }] };
         }
@@ -103,11 +113,14 @@ export function registerAihotTools(server: McpServer) {
         const params = new URLSearchParams();
         params.set('mode', mode ?? 'selected');
         if (category) params.set('category', category);
-        if (since) params.set('since', since);
-        if (take) params.set('take', String(take));
         if (q) params.set('q', q);
-        const data = await larkGet(`/api/public/items?${params.toString()}`);
-        if (data.error) return { content: [{ type: 'text', text: `Error: ${data.error}` }] };
+        if (since) {
+          const hours = (Date.now() - Date.parse(since)) / 3600000;
+          params.set('window', hours <= 24 ? '24h' : '7d');
+        }
+        if (take) params.set('limit', String(take));
+        const data = await larkGet(`/api/v1/items?${params.toString()}`);
+        if (data.error || data.detail) return { content: [{ type: 'text', text: `Error: ${data.detail || data.error}` }] };
         return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
       } catch (err: any) {
         return { content: [{ type: 'text', text: `Failed: ${err?.message ?? err}` }] };
@@ -122,8 +135,9 @@ export function registerAihotTools(server: McpServer) {
     { take: z.number().int().min(1).max(180).optional().default(30).describe('Number of archive entries') },
     async ({ take }) => {
       try {
-        const data = await larkGet(`/api/public/dailies?take=${take ?? 30}`);
-        if (data.error) return { content: [{ type: 'text', text: `Error: ${data.error}` }] };
+        const data = await larkGet('/api/v1/dailies');
+        if (data.error || data.detail) return { content: [{ type: 'text', text: `Error: ${data.detail || data.error}` }] };
+        if (Array.isArray(data.items)) data.items = data.items.slice(0, take ?? 30);
         return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
       } catch (err: any) {
         return { content: [{ type: 'text', text: `Failed: ${err?.message ?? err}` }] };

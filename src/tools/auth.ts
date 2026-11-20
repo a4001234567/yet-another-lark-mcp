@@ -55,7 +55,7 @@ export function registerAuthTools(server: McpServer) {
       'If open_id is unknown: returns the auth link as text — user can open it directly OR send any message to the bot to receive the card. Either path saves the open_id for next time.',
     ].join('\n'),
     {
-      module:          z.enum(['im', 'calendar', 'task', 'docs', 'people', 'all']).optional()
+      module:          z.enum(['im', 'calendar', 'task', 'docs', 'people', 'mail', 'all']).optional()
                          .describe('Which module to authorize. Defaults to all. Use a specific module to request only the minimum required scopes.'),
       scope:           z.string().optional().describe('Override with explicit space-separated OAuth scopes. Overrides module if provided.'),
       receive_id: z.string().optional().describe('open_id (ou_xxx) or chat_id (oc_xxx) to send the auth card to. Falls back to saved owner_open_id.'),
@@ -92,7 +92,7 @@ export function registerAuthTools(server: McpServer) {
                 msg_type:   'interactive',
                 content:    JSON.stringify(buildAuthCard(authUrl,
                   module && module !== 'all'
-                    ? `需要授权${({ calendar: '日历', task: '任务', docs: '文档' } as Record<string,string>)[module] ?? module}权限，请点击授权`
+                    ? `需要授权${({ calendar: '日历', task: '任务', docs: '文档', mail: '邮件' } as Record<string,string>)[module] ?? module}权限，请点击授权`
                     : '需要完成用户授权才能使用全部功能，请点击授权'
                 )),
               },

@@ -38,6 +38,68 @@ async function streamToBuffer(stream: any): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
+/** Pull human-readable strings out of a card JSON tree (works for v1 and v2). */
+function extractCardText(value: any, out: string[] = []): string[] {
+  if (!value || typeof value !== 'object') return out;
+  if (Array.isArray(value)) {
+    for (const v of value) extractCardText(v, out);
+    return out;
+  }
+  for (const [k, v] of Object.entries(value)) {
+    if ((k === 'content' || k === 'text') && typeof v === 'string') {
+      const s = v.trim();
+      if (s && out[out.length - 1] !== s) out.push(s);
+    } else {
+      extractCardText(v, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * Fetch a child message's full interactive-card JSON. The plain GET returns only
+ * the "please upgrade your client" shell; card_msg_content_type=raw_card_content
+ * returns {"json_card":"<string>"}. If the bot is not in the original chat the
+ * tenant token fails with 230002 — retry with the user token.
+ */
+async function getRawCard(client: any, messageId: string): Promise<{ card?: any; error?: string; via_user_token?: boolean }> {
+  const payload = () => ({
+    path: { message_id: messageId },
+    params: { card_msg_content_type: 'raw_card_content' },
+  }) as any;
+  const parse = (res: any): any | undefined => {
+    const raw = res?.data?.items?.[0]?.body?.content ?? res?.items?.[0]?.body?.content;
+    if (!raw) return undefined;
+    let content: any = raw;
+    try { content = JSON.parse(raw); } catch {}
+    const jsonCard = typeof content === 'string' ? content : (content?.json_card ?? content?.card);
+    if (typeof jsonCard === 'string') { try { return JSON.parse(jsonCard); } catch { return undefined; } }
+    return jsonCard && typeof jsonCard === 'object' ? jsonCard : undefined;
+  };
+  const attempt = async (opts?: any) => {
+    const res = await client.im.message.get(payload(), opts);
+    if (res?.code !== undefined && res.code !== 0) throw new Error(`Lark API ${res.code}: ${res.msg}`);
+    return parse(res);
+  };
+
+  let firstErr = '';
+  try {
+    const card = await attempt();
+    if (card) return { card };
+    firstErr = 'raw card content was empty';
+  } catch (e: any) {
+    firstErr = String(e?.response?.data ? `Lark API ${e.response.data.code}: ${e.response.data.msg}` : (e?.message ?? e));
+  }
+  try {
+    const card = await attempt(asUser());
+    if (card) return { card, via_user_token: true };
+    return { error: `${firstErr}; user-token retry returned no card` };
+  } catch (e: any) {
+    const second = String(e?.response?.data ? `Lark API ${e.response.data.code}: ${e.response.data.msg}` : (e?.message ?? e));
+    return { error: `${firstErr}; user-token retry: ${second}` };
+  }
+}
+
 export function registerImTools(server: McpServer) {
   // ── send ───────────────────────────────────────────────────────────────────
   server.tool(
@@ -212,7 +274,8 @@ export function registerImTools(server: McpServer) {
     [
       'Read the child messages inside a merged-forward (merge_forward) message.',
       'Give the merge_forward message_id (om_xxx); returns each child message with its',
-      'msg_type and parsed content — text body, file file_key/file_name, image image_key.',
+      'msg_type and parsed content — text body, file file_key/file_name, image image_key,',
+      'and interactive cards expanded to their full JSON (card_text holds the readable text).',
       'Set download_files=true to also download file/image children to local temp files.',
     ].join('\n'),
     {
@@ -242,6 +305,18 @@ export function registerImTools(server: McpServer) {
           create_time:      m.create_time,
           content:          body,
         };
+        if (m.msg_type === 'interactive') {
+          const raw = await getRawCard(client, m.message_id);
+          if (raw.card) {
+            entry.content = raw.card;
+            entry.card_raw = true;
+            if (raw.via_user_token) entry.card_via_user_token = true;
+            const text = extractCardText(raw.card);
+            if (text.length) entry.card_text = text.join('\n');
+          } else if (raw.error) {
+            entry.card_error = raw.error;
+          }
+        }
         if (download_files && body && (m.msg_type === 'file' || m.msg_type === 'image')) {
           const fileKey = body.file_key ?? body.image_key;
           const kind = m.msg_type === 'image' ? 'image' : 'file';

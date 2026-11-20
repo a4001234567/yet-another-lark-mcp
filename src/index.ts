@@ -36,6 +36,8 @@ import { registerTokenProxyTools } from './tools/token-proxy.js';
 import { registerAihotTools } from './tools/aihot.js';
 import { registerSshTools } from './tools/ssh.js';
 import { registerAmapTools } from './tools/amap.js';
+import { registerTeachTools } from './tools/teach.js';
+import { registerMailTools } from './tools/mail.js';
 import { live2d } from './tools/live2d.js';
 import { registerPrompts } from './prompts.js';
 
@@ -127,6 +129,8 @@ await registerTokenProxyTools(server);
 registerAihotTools(server);
 registerSshTools(server);
 registerAmapTools(server);
+registerTeachTools(server);
+registerMailTools(server);
 
 // Prompts (skill guides)
 registerPrompts(server);

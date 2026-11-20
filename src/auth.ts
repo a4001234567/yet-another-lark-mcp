@@ -53,6 +53,14 @@ export const MODULE_SCOPES: Record<string, string[]> = {
     'wiki:space:read', 'wiki:space:retrieve', 'wiki:space:write_only',
     'wiki:wiki',
   ],
+  mail: [
+    'mail:user_mailbox.message:readonly',
+    'mail:user_mailbox.message.subject:read',
+    'mail:user_mailbox.message.body:read',
+    'mail:user_mailbox.message.address:read',
+    'mail:user_mailbox.message:modify',
+    'mail:user_mailbox.folder:read',
+  ],
   // people uses TAT — no OAuth needed
   // bitable: not yet implemented
   // 'base:app:read', 'base:app:create', 'base:app:copy', 'base:app:update',

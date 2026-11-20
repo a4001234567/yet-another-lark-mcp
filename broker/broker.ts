@@ -52,6 +52,7 @@ const NAMES_FILE     = join(LOG_DIR, 'names.json');
 const SCHEDULES_DIR  = join(homedir(), '.config', 'lark-mcp');
 const SCHEDULES_FILE = join(SCHEDULES_DIR, 'schedules.json');
 const CARDS_FILE     = join(SCHEDULES_DIR, 'cards.json');
+const TEACH_QUEUE_FILE = join(SCHEDULES_DIR, 'teach-queue.json');   // 讲课台写、broker 读
 const PERSIST_PID    = join(LOG_DIR, 'persist.pid');   // 常驻 claude 的 pid，供启动时清残留
 
 mkdirSync(LOG_DIR, { recursive: true });
@@ -108,7 +109,20 @@ type CardExpiredItem = {
   expiry_at:  number;
 };
 
-type BatchItem = MessageItem | CardItem | ScheduleItem | CardExpiredItem;
+// 讲课台的「开讲请求」——缺月在讲课台点了唤醒一个没开过的章时，讲课台丢进本地队列，
+// broker 取来塞进 pending 叫醒 Agent（Agent 再发确认卡、确认后才开会话）。
+type TeachItem = {
+  kind:           'teach';
+  id:             string;
+  course:         string;
+  course_title?:  string;
+  chapter:        string;
+  chapter_title?: string;
+  page?:          number;
+  ts:             number;
+};
+
+type BatchItem = MessageItem | CardItem | ScheduleItem | CardExpiredItem | TeachItem;
 
 // 待推送队列 —— flush 时整批取走并清空。
 const pending: BatchItem[] = [];
@@ -386,6 +400,48 @@ function pollCards(): void {
   if (pushed) scheduleTick();
 }
 
+// ── 讲课台「开讲请求」队列（单独快一档：点了唤醒要马上有反应）────────────────
+// 单一事实来源：~/.config/lark-mcp/teach-queue.json（讲课台 server.py 写入一份数组）。
+// broker 只做一件事：读出来、塞进 pending 叫醒 Agent、然后把队列清空（取走即消费）。
+// 谁写谁读约定见讲课台 prompts/白砚.md。
+
+function loadTeachQueue(): any[] {
+  try {
+    const raw = JSON.parse(readFileSync(TEACH_QUEUE_FILE, 'utf-8'));
+    return Array.isArray(raw) ? raw : [];
+  } catch { return []; }
+}
+
+function saveTeachQueue(list: any[]): void {
+  try {
+    mkdirSync(SCHEDULES_DIR, { recursive: true });
+    writeFileSync(TEACH_QUEUE_FILE, JSON.stringify(list, null, 2), 'utf-8');
+  } catch (e: any) { log(`写 teach-queue 失败: ${e?.message ?? e}`); }
+}
+
+function pollTeach(): void {
+  const list = loadTeachQueue();
+  if (!list.length) return;
+  let pushed = false;
+  for (const r of list) {
+    if (!r || typeof r !== 'object' || !r.id) continue;
+    pending.push({
+      kind:          'teach',
+      id:            String(r.id),
+      course:        String(r.course ?? ''),
+      course_title:  r.course_title,
+      chapter:       String(r.chapter ?? ''),
+      chapter_title: r.chapter_title,
+      page:          typeof r.page === 'number' ? r.page : undefined,
+      ts:            typeof r.ts === 'number' ? r.ts : Date.now(),
+    });
+    log(`讲课台请求：开讲 ${r.course_title ?? r.course} 第${r.chapter}章 ${r.chapter_title ?? ''}`);
+    pushed = true;
+  }
+  saveTeachQueue([]);   // 取走即消费，别重启后重放
+  if (pushed) scheduleTick();
+}
+
 // ── Driver：把一批事件喂给一轮 claude -p ────────────────────────────────────
 
 // 无头一轮里要告诉 Agent：你在 broker 模式下，别去碰 watch，收尾就直接结束。
@@ -446,6 +502,9 @@ function renderBatch(batch: BatchItem[]): string {
     } else if (e.kind === 'card_expired') {
       lines.push(`#${i + 1} 卡片过期 | msg_id: ${e.message_id} | 类型: ${e.card_type}${e.title ? ` | 标题: ${e.title}` : ''} | 到点: ${fmtTime(e.expiry_at)}`);
       lines.push(`   → 调 feishu_im_expire_cards 把它 patch 成已失效`);
+    } else if (e.kind === 'teach') {
+      lines.push(`#${i + 1} 讲课台请求 | 开讲: ${e.course_title ?? e.course} · 第${e.chapter}章 ${e.chapter_title ?? ''} | 起始 PDF 页: ${e.page ?? '?'} | 时间: ${fmtTime(e.ts)}`);
+      lines.push(`   → 缺月在讲课台点了「唤醒」一个还没开过的章。先给他发一张确认卡（feishu_im_send_confirm，blocking=false，写清开哪门、哪章、从哪页起，用蓝色底），他点了确认再开会话（先落网页、你给分身交代任务、分身开场白作第一句）；卡没点或过期就当没开，别动。`);
     } else {
       lines.push(`#${i + 1} 定时提醒触发 | ${e.label} (id=${e.id}${e.cron ? `, cron=${e.cron}` : ''}) | 原定时间: ${fmtTime(e.fire_at)}`);
     }
@@ -801,6 +860,7 @@ async function main(): Promise<void> {
   await fetchOwnOpenId();
   startReceiver();
   setInterval(() => { pollSchedules(); pollCards(); }, 30_000);   // 30s 扫一遍：定时任务 + 卡片过期（顺带重载 names.json）
+  setInterval(pollTeach, 3_000);   // 讲课台请求单独快一档：点了唤醒要几秒内有反应
 }
 
 main();
